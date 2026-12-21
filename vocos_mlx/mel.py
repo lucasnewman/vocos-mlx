@@ -81,9 +81,12 @@ def mel_filters(
 
 @lru_cache(maxsize=None)
 def hanning(size):
-    return mx.array(
-        [0.5 * (1 - math.cos(2 * math.pi * n / (size - 1))) for n in range(size)]
-    )
+    # Periodic Hann, matching torch.hann_window() and so torchaudio's
+    # Spectrogram. Dividing by size - 1 gives the symmetric window instead:
+    # not the window the reference uses, and its squared overlap-add envelope
+    # is flat only to ~1e-4 rather than exactly.
+    n = mx.arange(size, dtype=mx.float32)
+    return 0.5 * (1.0 - mx.cos(2.0 * math.pi * n / size))
 
 
 def stft(x, window, nperseg=256, noverlap=None, nfft=None, pad_mode="constant"):
@@ -112,7 +115,7 @@ def stft(x, window, nperseg=256, noverlap=None, nfft=None, pad_mode="constant"):
     return mx.fft.rfft(x * window)
 
 
-def istft(x, window, nperseg=256, noverlap=None, nfft=None):
+def istft(x, window, nperseg=256, noverlap=None, nfft=None, center=True):
     if nfft is None:
         nfft = nperseg
     if noverlap is None:
@@ -132,10 +135,19 @@ def istft(x, window, nperseg=256, noverlap=None, nfft=None):
 
         # overlap-add the inverse transformed frame, scaled by the window
         reconstructed[start:end] += frame_time * window
-        window_sum[start:end] += window
+        window_sum[start:end] += window * window
 
-    # normalize by the sum of the window values
+    # Normalize by the sum of the SQUARED window: the frames were multiplied by
+    # the window once in the forward transform and once again just above, so
+    # that is the envelope to divide out (torch.istft does the same). Dividing
+    # by sum(window) instead leaves a constant 0.75x gain for a Hann window at
+    # 75% overlap, i.e. -2.5 dB on every sample.
     reconstructed = mx.where(window_sum != 0, reconstructed / window_sum, reconstructed)
+
+    # torch.istft(center=True) drops the padding the forward transform added.
+    if center:
+        pad = nperseg // 2
+        reconstructed = reconstructed[pad : reconstructed.shape[0] - pad]
 
     return reconstructed
 
@@ -154,8 +166,14 @@ def log_mel_spectrogram(
     if padding > 0:
         audio = mx.pad(audio, (0, padding))
 
-    freqs = stft(audio, hanning(n_fft), nperseg=n_fft, noverlap=hop_length)
-    magnitudes = freqs[:-1, :].abs()
+    freqs = stft(
+        audio,
+        hanning(n_fft),
+        nperseg=n_fft,
+        noverlap=hop_length,
+        pad_mode="reflect",
+    )
+    magnitudes = freqs.abs()
     filters = mel_filters(
         sample_rate=sample_rate,
         n_fft=n_fft,
@@ -164,5 +182,5 @@ def log_mel_spectrogram(
         mel_scale="htk",
     )
     mel_spec = magnitudes @ filters.T
-    log_spec = mx.maximum(mel_spec, 1e-5).log()
+    log_spec = mx.maximum(mel_spec, 1e-7).log()
     return mx.expand_dims(log_spec, axis=0)

@@ -111,6 +111,7 @@ class ISTFTHead(nn.Module):
         super().__init__()
         self.n_fft = n_fft
         self.hop_length = hop_length
+        self.padding = padding
         self.out = nn.Linear(dim, n_fft + 2)
 
     def __call__(self, x: mx.array) -> mx.array:
@@ -127,6 +128,7 @@ class ISTFTHead(nn.Module):
             self.n_fft,
             self.hop_length,
             self.n_fft,
+            center=self.padding == "center",
         )
         return audio
 
